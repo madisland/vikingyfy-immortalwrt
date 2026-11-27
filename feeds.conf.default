@@ -1,10 +1,10 @@
-src-git packages https://github.com/immortalwrt/packages.git
-src-git luci https://github.com/immortalwrt/luci.git
-src-git routing https://github.com/VIKINGYFY/routing.git
-src-git telephony https://github.com/VIKINGYFY/telephony.git
-src-git video https://github.com/openwrt/video.git
-src-git pon_drivers https://github.com/pbs05/openwrt-pon-drivers.git
-src-git pon_userspace https://github.com/pbs05/openwrt-pon-userspace.git
+src-git packages https://github.com/immortalwrt/packages.git^decf94639ffd6ddd26591c190b547c6b7eea150b
+src-git luci https://github.com/immortalwrt/luci.git^8724b54de3a760294aedeb10a29ffba7e44cca2f
+src-git routing https://github.com/VIKINGYFY/routing.git^47047b160635faa7592786dea52dc5f10a9c3498
+src-git telephony https://github.com/VIKINGYFY/telephony.git^d4acbe7fd8daa13aac70a886a67bed4a4434fad8
+src-git video https://github.com/openwrt/video.git^6a3b5fd6e963f41caa73ef4f691e156d467e2894
+src-git pon_drivers https://github.com/pbs05/openwrt-pon-drivers.git^47ad31349807099cf84c8ca9fb1a3f10120ef9ee
+src-git pon_userspace https://github.com/pbs05/openwrt-pon-userspace.git^a903fcc80f4b89f9b9e59a02d3ba1fc5550819a5
 #src-git targets https://github.com/openwrt/targets.git
 #src-git oldpackages http://git.openwrt.org/packages.git
 #src-link custom /usr/src/openwrt/custom-feed
