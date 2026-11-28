@@ -17,6 +17,7 @@ libubus.guard(ex_handler);
 
 hostapd.data.config = {};
 hostapd.data.pending_config = {};
+hostapd.data.setup_errors = {};
 hostapd.data.apsta_freq = {};
 hostapd.data.apsta_stopped = {};
 hostapd.data.link_reload = {};
@@ -207,7 +208,11 @@ function iface_add(phy, config, phy_status)
 
 	let freq_info = iface_freq_info(iface, config, phy_status);
 
-	return iface.start(freq_info) >= 0;
+	if (freq_info && iface.start(freq_info))
+		return true;
+
+	hostapd.remove_iface(phy);
+	return false;
 }
 
 function bss_macaddr_name(group, bss)
@@ -413,11 +418,7 @@ function __iface_pending_next(pending, state, ret, data)
 			hostapd.printf(`hostapd.add_iface failed for phy ${phy} ifname=${bss.ifname}`);
 			hostapd.data.setup_errors[phy] = 'AP_INTERFACE_START_FAILED';
 		}
-		pending.call("wpa_supplicant", "phy_set_state", {
-			phy: phydev.phy,
-			radio: phydev.radio ?? -1,
-			stop: false
-		});
+		iface_supplicant_start(phydev);
 		return null;
 	case "done":
 	default:
@@ -523,7 +524,6 @@ function iface_link_reload_cancel(name)
 function iface_restart(phydev, config, old_config)
 {
 	let phy = phydev.name;
-	hostapd.data.setup_errors ??= {};
 	delete hostapd.data.setup_errors[phy];
 	let pending = hostapd.data.pending_config[phy];
 
@@ -571,7 +571,7 @@ function iface_restart(phydev, config, old_config)
 	iface_macaddr_sync(phydev, config);
 
 	iface_pending_init(phydev, config);
-	return true;
+	return !hostapd.data.setup_errors[phy];
 }
 
 function array_to_obj(arr, key, start)
@@ -1202,6 +1202,71 @@ function iface_runs_channel(name, config)
 	       (!wanted.sec_channel || running.center_seg0_idx == wanted.center_seg0_idx);
 }
 
+const DFS_IDLE_UPGRADE_MS = 30000;
+
+function dfs_idle_check(name, recovery)
+{
+	delete recovery.timer;
+	let config = hostapd.data.config[name];
+	let iface = hostapd.interfaces[name];
+	if (config?.dfs_upgrade !== recovery || !iface)
+		return;
+
+	let running = iface.freq_running();
+	let status = iface.state();
+	if (recovery.previous) {
+		if (status != "ENABLED" && status != "DISABLED" &&
+		    !(status == "DFS" && !iface.cac()))
+			return;
+
+		let previous = recovery.previous;
+		delete recovery.previous;
+		if (status == "ENABLED" && running?.oper_chwidth == 2) {
+			recovery.result = "dfs_idle_upgrade";
+			hostapd.printf(`Restored 160 MHz on idle radio ${name}`);
+		} else {
+			recovery.result = "dfs_upgrade_failed";
+			hostapd.printf(`160 MHz recovery failed on ${name}`);
+			if (status != "ENABLED")
+				iface.switch_channel(previous, true);
+		}
+		return;
+	}
+
+	if (recovery.result == "dfs_idle_upgrade" && running?.reason == "dfs_radar") {
+		delete recovery.result;
+		delete recovery.attempted;
+	}
+	if (recovery.attempted || status != "ENABLED" || !running ||
+	    running.oper_chwidth > 1 || !iface.idle() || iface.csa_in_progress() ||
+	    hostapd.data.pending_config[name] || hostapd.data.link_reload[name] ||
+	    running.reason == "channel_switch" ||
+	    (!config.dfs_nop_fallback && !(running.reason in ["dfs_radar", "dfs_nop"])))
+		return;
+
+	try {
+		const utils = import("wifi.utils");
+		const channels = import("wifi.channels");
+		let phy = utils.wiphy_info(config.phy);
+		let freq = channels.dfs_upgrade_frequency(phy, utils.wiphy_band(phy, "5g"),
+		                                          recovery, running.frequency);
+		let target = freq && hostapd.freq_info(freq, null, 2);
+		let previous = hostapd.freq_info(running.frequency, running.sec_channel,
+		                                 running.oper_chwidth);
+		if (!target || !previous)
+			return;
+
+		recovery.attempted = true;
+		recovery.previous = previous;
+		hostapd.printf(`Trying 160 MHz on idle radio ${name}, frequency ${freq} MHz`);
+		iface.switch_channel(target, true);
+		if (!recovery.timer)
+			recovery.timer = uloop.timer(0, () => dfs_idle_check(name, recovery));
+	} catch (e) {
+		hostapd.printf(`160 MHz recovery on ${name}: ${e}`);
+	}
+}
+
 const status_bss_color_re = /^he_bss_color=([0-9]+)$/;
 
 // hostapd leaves the configured color by itself after a color collision, so
@@ -1651,6 +1716,8 @@ function iface_config_remove(name, old_config)
 {
 	let pending = hostapd.data.pending_config[name];
 
+	csa_timer_cancel(name);
+	iface_link_reload_cancel(name);
 	// an aborted setup can have stopped wpa_supplicant
 	if (pending) {
 		pending.abort();
@@ -1847,6 +1914,7 @@ function iface_link_reload_timed(phy, name, bss)
 function iface_set_config(name, config)
 {
 	let old_config = hostapd.data.config[name];
+	old_config?.dfs_upgrade?.timer?.cancel();
 	let reload = hostapd.data.link_reload[name];
 
 	// The radio runs the configuration from before the announced restart
@@ -1854,12 +1922,9 @@ function iface_set_config(name, config)
 		old_config = reload.old_config;
 
 	if (!config) {
-		iface_link_reload_cancel(name);
 		delete hostapd.data.config[name];
 		return iface_config_remove(name, old_config);
 	}
-
-	hostapd.data.config[name] = config;
 
 	let phy = config.phy;
 	let phydev = phy_open(phy, config.radio_idx);
@@ -1868,10 +1933,10 @@ function iface_set_config(name, config)
 		return false;
 	}
 
+	hostapd.data.config[name] = config;
 	config.orig_bss = [ ...config.bss ];
 	iface_check_mld(phydev, name, config);
 	if (!length(config.bss)) {
-		iface_link_reload_cancel(name);
 		iface_macaddr_prune(name, config);
 		return iface_config_remove(name, old_config);
 	}
@@ -1950,7 +2015,7 @@ function iface_load_config(phy, radio, filename)
 
 	let f = open(filename, "r");
 	if (!f)
-		return config;
+		return null;
 
 	let bss;
 	let line;
@@ -1963,7 +2028,8 @@ function iface_load_config(phy, radio, filename)
 			continue;
 
 		if (val[0] == "interface") {
-			bss = config_add_bss(config, val[1]);
+			if (val[1])
+				bss = config_add_bss(config, val[1]);
 			break;
 		}
 
@@ -1982,6 +2048,16 @@ function iface_load_config(phy, radio, filename)
 			continue;
 		}
 
+		if (val[0] == "#dfs_upgrade") {
+			config.dfs_upgrade = json(val[1]);
+			continue;
+		}
+
+		if (val[0] == "#dfs_nop_fallback") {
+			config.dfs_nop_fallback = true;
+			continue;
+		}
+
 		if (val[0] == "#num_global_macaddr")
 			config[substr(val[0], 1)] = int(val[1]);
 		else if (val[0] == "#macaddr_base")
@@ -1990,6 +2066,10 @@ function iface_load_config(phy, radio, filename)
 			config[val[0]] = int(val[1]);
 
 		push(config.radio.data, line);
+	}
+	if (!bss) {
+		f.close();
+		return null;
 	}
 
 	while ((line = rtrim(f.read("line"), "\n")) != null) {
@@ -2508,10 +2588,13 @@ let main_obj = {
 			}
 
 			let ret = iface.start(freq_info);
-			if (!ret)
+			if (!ret) {
+				hostapd.data.setup_errors[phy] = 'AP_INTERFACE_START_FAILED';
 				return libubus.STATUS_UNKNOWN_ERROR;
+			}
 
 			delete hostapd.data.apsta_stopped[phy];
+			delete hostapd.data.setup_errors[phy];
 			return 0;
 		}
 	},
@@ -2592,20 +2675,20 @@ let main_obj = {
 				hostapd.data.config[name] = config;
 			}
 
-			let config = iface_load_config(phy, radio, file);
+			let config = file ? iface_load_config(phy, radio, file) : null;
 
 			hostapd.printf(`Set new config for phy ${name}: ${file}`);
-			hostapd.data.setup_errors ??= {};
 			delete hostapd.data.setup_errors[name];
 			let accepted = (!file || config) && iface_set_config(name, config) !== false;
 			if (!accepted)
-				hostapd.data.setup_errors[name] = 'AP_CONFIG_REJECTED';
+				hostapd.data.setup_errors[name] ??= 'AP_CONFIG_REJECTED';
 
 			if (hostapd.data.auth_obj)
 				hostapd.data.auth_obj.notify("reload", { phy, radio });
 
 			return {
-				pid: hostapd.getpid(), accepted: !!accepted
+				pid: hostapd.getpid(), accepted: !!accepted,
+				error: hostapd.data.setup_errors[name]
 			};
 		}
 	},
@@ -2616,11 +2699,17 @@ let main_obj = {
 				return libubus.STATUS_INVALID_ARGUMENT;
 			let name = phy_name(req.args.phy, req.args.radio);
 			let iface = hostapd.interfaces[name];
+			let running = iface?.freq_running();
+			let recovery = hostapd.data.config[name]?.dfs_upgrade;
 			return {
 				status: hostapd.data.apsta_stopped[name] ? "WAITING_STA" :
 					(hostapd.data.pending_config[name] || hostapd.data.link_reload[name]) ? "STARTING" :
 					iface?.state(),
 				error: hostapd.data.setup_errors?.[name],
+				channel_reason: hostapd.data.apsta_freq[name] ? "sta_follow" :
+					(recovery?.result && running?.reason == "ht_coexistence") ?
+						recovery.result : running?.reason ?? recovery?.result,
+				dfs_upgrade: recovery?.previous ? "checking" : null,
 			};
 		}
 	},
@@ -2876,6 +2965,15 @@ return {
 		hostapd.data.obj?.notify("cac_start",
 			{ wiphy: hostapd.data.config[phy]?.phy, ...cac },
 			null, null, null, -1);
+	},
+	dfs_update: function(name) {
+		let recovery = hostapd.data.config[name]?.dfs_upgrade;
+		if (!recovery)
+			return;
+
+		recovery.timer?.cancel();
+		recovery.timer = uloop.timer(recovery.previous ? 0 : DFS_IDLE_UPGRADE_MS,
+		                             () => dfs_idle_check(name, recovery));
 	},
 	sta_auth: function(iface, sta) {
 		let msg = { iface, sta };

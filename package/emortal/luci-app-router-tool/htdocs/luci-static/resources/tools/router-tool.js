@@ -50,6 +50,7 @@ function sectionValues(config, sid, section = uci.sections(config).find(s => s['
 }
 
 const routedConfigs = [ 'network', 'dhcp', 'firewall', 'router-tool' ];
+const wirelessConfigs = [ 'wireless', 'network', 'firewall' ];
 
 function values(configs) {
 	return Object.fromEntries(configs.filter(config => uci.state.values[config]).map(config =>
@@ -426,6 +427,9 @@ function wirelessStatusText(state) {
 		return _('Wireless is disabled');
 	if (error || state.failed || status == 'DISABLED')
 		return _('Wireless configuration failed') + (error ? ' (' + error + ')' : '');
+	if (status == 'DFS' && !state.cac_active &&
+	    (state.plan_reason == 'dfs_wait' || [ 'dfs_nop', 'dfs_radar' ].includes(state.channel_reason)))
+		return _('Waiting for the DFS non-occupancy period to end');
 	if (state.cac_active || status == 'DFS')
 		return state.cac ? _('DFS availability check (%d s remaining)').format(state.cac) : _('DFS availability check');
 	if (status == 'ACS') return _('Selecting a channel');
@@ -442,22 +446,42 @@ function configuredBandwidth(htmode) {
 function wirelessAdjustmentReasons(data, ap, automatic) {
 	const reasons = [];
 	const channel = +ap.channel;
-	if (channel > 0 && +data.channel > 0 && channel != +data.channel)
-		reasons.push(_('Channel changed (reason not reported)'));
-	else if (channel > 0 && automatic && data.candidates?.length && !data.candidates.includes(String(channel)))
-		reasons.push(_('Operating channel outside the candidate list'));
-
 	const requested = data.chanbw > 0 ? String(data.chanbw) : configuredBandwidth(data.htmode);
 	const actual = ap.width ? String(ap.width) : null;
-	if (requested && actual && actual != requested) {
-		const planned = configuredBandwidth(data.planned_htmode);
-		if (actual == planned)
-			reasons.push(_('Bandwidth selected from available channel blocks'));
-		else if (data.band == '2g' && !data.noscan && planned == '40' && actual == '20')
-			reasons.push(_('Possible 20/40 MHz coexistence limit'));
-		else
-			reasons.push(_('Bandwidth adjusted (reason not reported)'));
-	}
+	const selected = configuredBandwidth(data.planned_htmode);
+	const moved = channel > 0 && +data.channel > 0 && channel != +data.channel;
+	const outside = channel > 0 && automatic && data.candidates?.length && !data.candidates.includes(String(channel));
+	const narrowed = requested && actual && actual != requested;
+	const runtimeWidthChanged = (selected || requested) && actual && actual != (selected || requested);
+	const explanations = {
+		dfs_radar: _('Channel or bandwidth changed after radar detection'),
+		dfs_nop: _('Skipped channel blocks in the DFS non-occupancy period'),
+		dfs_excluded: _('Adjusted bandwidth to exclude DFS channels'),
+		dfs_idle_upgrade: _('Restored 160 MHz while the radio was idle'),
+		dfs_upgrade_failed: _('160 MHz recovery failed'),
+		sta_follow: _('Following the station uplink channel'),
+		ht_coexistence: _('Adjusted channel or bandwidth for 20/40 MHz coexistence'),
+		ht_scan_failed: _('Using 20 MHz because the coexistence scan failed'),
+		channel_blocks: _('Bandwidth selected from available channel blocks'),
+		channel_switch: _('Applied a channel switch request'),
+	};
+	const runtime = data.channel_reason;
+	if (explanations[runtime] && (moved || outside || runtimeWidthChanged ||
+	    [ 'dfs_radar', 'dfs_idle_upgrade', 'dfs_upgrade_failed' ].includes(runtime)))
+		reasons.push(explanations[runtime]);
+	const plan = data.plan_reason;
+	if (actual && actual == selected && !outside && runtime != 'dfs_idle_upgrade' &&
+	    explanations[plan] && (narrowed || plan == 'dfs_nop') && plan != runtime)
+		reasons.push(explanations[plan]);
+	if (reasons.length)
+		return reasons;
+
+	if (outside)
+		reasons.push(_('Operating channel outside the candidate list'));
+	else if (moved)
+		reasons.push(_('Operating channel %d differs from the configured channel').format(channel));
+	if (narrowed && actual == selected)
+		reasons.push(_('Bandwidth selected from available channel blocks'));
 	return reasons;
 }
 
@@ -487,7 +511,7 @@ return baseclass.extend({
 		const dfs = active.find(ap => ap.cac_active || ap.status == 'DFS');
 		const status = data.status ?? (enabled[0] ?? active[0])?.status;
 		const disabled = data.disabled || radio.get('disabled') == '1';
-		const shared = wirelessStatusText({ ...data, status, disabled, cac_active: !!dfs, cac: dfs?.cac });
+		const shared = wirelessStatusText({ ...data, status, disabled, cac_active: dfs?.cac_active, cac: dfs?.cac });
 		const operating = !shared && status == 'ENABLED' ? enabled.find(ap => ap.width) ?? enabled[0] : null;
 
 		const details = new Map();
@@ -513,7 +537,8 @@ return baseclass.extend({
 			fields.push(_('Device is not active'));
 		if (data.htmode) {
 			fields.push(_('Configured bandwidth') + ' ' + data.htmode);
-			if (data.planned_htmode && data.planned_htmode != data.htmode)
+			if (data.planned_htmode && data.planned_htmode != data.htmode &&
+			    data.channel_reason != 'dfs_idle_upgrade')
 				fields.push(_('Selected bandwidth') + ' ' + data.planned_htmode);
 		}
 		const automatic = data.channel == 'auto' || data.channel == '0';
@@ -535,20 +560,50 @@ return baseclass.extend({
 	},
 
 	addAcsChannelList(section) {
+		const options = [ 'channels', 'channel_list', 'chanlist' ];
 		const list = section.taboption('advanced', form.Value, 'channels', _('ACS channel list'),
 			_('Separate channels with spaces. Use a hyphen for a range. Leave empty to use every channel compatible with the selected bandwidth.'));
 		list.placeholder = '36 40 44 48';
-		list.validate = (section_id, value) => !value || /^ *\d+(?:-\d+)?(?: +\d+(?:-\d+)?)* *$/.test(value)
-			|| _('Use spaces to separate channel numbers or ranges.');
+		list.load = sid => {
+			const value = options.map(name => uci.get('wireless', sid, name)).find(value => value != null);
+			return value == null ? null : L.toArray(value).join(' ').trim().replace(/[ ,\t]+/g, ' ');
+		};
+		list.write = (sid, value) => {
+			uci.set('wireless', sid, 'channels', value.trim());
+			for (const name of options.slice(1)) uci.unset('wireless', sid, name);
+		};
+		list.remove = sid => {
+			if (list.cfgvalue(sid))
+				for (const name of options) uci.unset('wireless', sid, name);
+		};
+		list.validate = (section_id, value) => {
+			const text = value?.trim();
+			if (!text) return true;
+			const valid = text.split(/ +/).every(token => {
+				const range = /^(\d{1,3})(?:-(\d{1,3}))?$/.exec(token);
+				if (!range) return false;
+				const first = Number(range[1]);
+				const last = Number(range[2] ?? range[1]);
+				return first >= 1 && last >= first && last <= 233;
+			});
+			return valid || _('Enter channel numbers from 1 to 233 or ascending ranges, separated by spaces.');
+		};
+
+		const recovery = section.taboption('advanced', form.Flag, 'dfs_idle_upgrade',
+			_('Restore 160 MHz when idle'),
+			_('Allows a narrower bandwidth during DFS with automatic 5 GHz channel selection and no ACS channel list. Clients joining during a foreground DFS check must wait.'));
+		recovery.depends({ _freq: /^(?:EHT|HE|VHT)160,5g,auto$/ });
+		recovery.rmempty = true;
 	},
 
 	trackWireless(map) {
 		if (map._routerToolWireless) return;
 		map._routerToolWireless = true;
+		for (const config of wirelessConfigs) map.chain(config);
 		let before;
 		const load = map.load.bind(map), save = map.save.bind(map);
 		map.load = function() {
-			return load().then(() => { before = values([ 'wireless' ]); });
+			return load().then(() => { before = values(wirelessConfigs); });
 		};
 		map.save = function(cb, silent) {
 			return queueSave(() => save(async () => {
