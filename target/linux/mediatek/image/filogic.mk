@@ -990,32 +990,6 @@ define Device/bazis_ax3000wm
 endef
 TARGET_DEVICES += bazis_ax3000wm
 
-define Device/beeconmini_seed-ac5s-common
-  DEVICE_VENDOR := BeeconMini
-  DEVICE_MODEL := SEED AC5S
-  DEVICE_DTS_DIR := ../dts
-  DEVICE_PACKAGES := bmgsw mkf2fs nvme-cli kmod-nvme \
-	mt7987-2p5g-phy-firmware kmod-phy-airoha-en8811h
-endef
-
-define Device/beeconmini_seed-ac5s
-  $(call Device/beeconmini_seed-ac5s-common)
-  DEVICE_DTS := mt7987a-beeconmini-seed-ac5s
-  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
-endef
-TARGET_DEVICES += beeconmini_seed-ac5s
-
-define Device/beeconmini_seed-ac5s-nor
-  $(call Device/beeconmini_seed-ac5s-common)
-  DEVICE_VARIANT := (NOR)
-  DEVICE_DTS := mt7987a-beeconmini-seed-ac5s-nor
-  IMAGE_SIZE := 30336k
-  KERNEL_INITRAMFS := kernel-bin | lzma | \
-	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
-  IMAGE/sysupgrade.bin := append-kernel | pad-to 128k | append-rootfs | pad-rootfs | check-size | append-metadata
-endef
-TARGET_DEVICES += beeconmini_seed-ac5s-nor
-
 define Device/benton_sn-r1
   DEVICE_VENDOR := Benton
   DEVICE_MODEL := SN-R1
@@ -3776,6 +3750,32 @@ define Device/routerich_be7200
   ARTIFACT/bl31-uboot.fip := mt7987-bl31-uboot routerich_be7200
 endef
 TARGET_DEVICES += routerich_be7200
+
+define Device/ruijie_rg-eg310mg-p
+  DEVICE_VENDOR := Ruijie
+  DEVICE_MODEL := RG-EG310MG-P
+  DEVICE_DTS := mt7988a-ruijie-rg-eg310mg-p
+  DEVICE_DTS_DIR := ../dts
+  DEVICE_PACKAGES := -wpad-openssl kmod-dsa-rtl837x kmod-hwmon-lm75 kmod-hwmon-pwmfan \
+	luci-app-poe-controller luci-i18n-poe-controller-zh-cn
+  DEVICE_COMPAT_VERSION := 2.0
+  DEVICE_COMPAT_MESSAGE := The 230 MiB UBI layout requires the matching bootloader and a fresh installation
+  KERNEL_LOADADDR := 0x48080000
+  BLOCKSIZE := 128k
+  PAGESIZE := 2048
+  IMAGE_SIZE := 235520k
+  NAND_SIZE := 256m
+  KERNEL_IN_UBI := 1
+  KERNEL = kernel-bin | lzma | \
+	fit-with-netgear-top-level-rootfs-node lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
+  KERNEL_INITRAMFS := kernel-bin | lzma | \
+	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd
+  IMAGES := factory.bin factory.ubi sysupgrade.bin
+  IMAGE/factory.bin := sysupgrade-tar | check-size
+  IMAGE/factory.ubi := append-ubi | check-size
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+endef
+TARGET_DEVICES += ruijie_rg-eg310mg-p
 
 define Device/ruijie_rg-x60
   DEVICE_VENDOR := Ruijie

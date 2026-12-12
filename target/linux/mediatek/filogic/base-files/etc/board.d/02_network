@@ -8,6 +8,9 @@ mediatek_setup_interfaces()
 	local board="$1"
 
 	case $board in
+	ruijie,rg-eg310mg-p)
+		ucidef_set_interfaces_lan_wan "lan0 lan1 lan2 lan3 lan4 lan5 lan6 lan7 lan8" "wan"
+		;;
 	abt,asr3000|\
 	buffalo,wsr-6000ax8|\
 	cmcc,rax3000m|\
@@ -182,8 +185,6 @@ mediatek_setup_interfaces()
 		;;
 	airpi,ap3000m|\
 	bazis,ax3000wm|\
-	beeconmini,seed-ac5s|\
-	beeconmini,seed-ac5s-nor|\
 	cudy,m3000-v1|\
 	cudy,m3000-v1-ubootmod|\
 	cudy,m3000-v2-yt8821|\
@@ -309,6 +310,11 @@ mediatek_setup_macs()
 	local label_mac=""
 
 	case $board in
+	ruijie,rg-eg310mg-p)
+		lan_mac=$(mtd_get_mac_ascii product_info ethaddr)
+		wan_mac=$(macaddr_add "$lan_mac" 2)
+		label_mac=$lan_mac
+		;;
 	airpi,ap3000m)
 		base_mac=$(macaddr_generate_from_mmc_cid mmcblk0)
 		lan_mac=$base_mac
@@ -423,11 +429,6 @@ mediatek_setup_macs()
 		;;
 	yuncore,ax835)
 		label_mac=$(mtd_get_mac_binary "Factory" 0x4)
-		;;
-	beeconmini,seed-ac5s|\
-	beeconmini,seed-ac5s-nor)
-		lan_mac=$(mtd_get_mac_binary "art" 0x0)
-		wan_mac=$(macaddr_add "$lan_mac" 1)
 		;;
 	esac
 
