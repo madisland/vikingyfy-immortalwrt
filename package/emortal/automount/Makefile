@@ -26,20 +26,11 @@ define Package/automount
     +(!TARGET_ramips&&USB_SUPPORT):kmod-usb-storage-uas \
     +kmod-fs-ext4 \
     +kmod-fs-exfat \
-    +kmod-fs-ntfs \
+    +kmod-fs-ntfs3 \
     +kmod-fs-vfat
   PKGARCH:=all
 endef
 
-define Package/ntfs3-mount
-  SECTION:=utils
-  CATEGORY:=Utilities
-  SUBMENU:=Filesystem
-  TITLE:=NTFS mount script for Paragon NTFS3 driver
-  DEPENDS:=+kmod-fs-ntfs3
-  VARIANT:=ntfs3-mount
-  PKGARCH:=all
-endef
 
 define Build/Compile
 endef
@@ -47,12 +38,9 @@ endef
 define Package/automount/install
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_CONF) ./files/09-anonmount $(1)/etc/uci-defaults/
-endef
 
-define Package/ntfs3-mount/install
 	$(INSTALL_DIR) $(1)/sbin
 	$(INSTALL_BIN) ./files/mount.ntfs $(1)/sbin
 endef
 
 $(eval $(call BuildPackage,automount))
-$(eval $(call BuildPackage,ntfs3-mount))
